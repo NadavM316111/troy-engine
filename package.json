@@ -42,7 +42,8 @@
     "q:allweeks": "tsx src/quant/allweeks.ts",
     "q:fiveyear": "tsx src/quant/fiveyear.ts",
     "q:fiveweeks": "tsx src/quant/fiveweeks.ts",
-    "q:windowfacts": "tsx src/quant/windowfacts.ts"
+    "q:windowfacts": "tsx src/quant/windowfacts.ts",
+    "q:tilt": "tsx src/quant/tilt.ts"
   },
   "dependencies": {
     "@neondatabase/serverless": "^0.10.4",

@@ -215,8 +215,7 @@ async function main() {
   const swingGuard = (fn: () => Promise<void>) => async () => { try { if (await claimLock(HOLDER)) await fn() } catch (e: any) { await log('error', 'swing job failed', { err: String(e?.stack ?? e) }) } }
   cron.schedule('20,35,50 16 * * 1-5', swingGuard(swingAfterClose), tz)
   cron.schedule('*/15 17-19 * * 1-5', swingGuard(swingAfterClose), tz)
-  cron.schedule('35,45,55 9 * * 1-5', swingGuard(swingAtOpen), tz)
-  cron.schedule('*/10 10-11 * * 1-5', swingGuard(swingAtOpen), tz)
+  cron.schedule('0,10,20,30,40,50 10-11 * * 1-5', swingGuard(swingAtOpen), tz)   // fills at 10:00, retries every 10 min to 11:50
   // On boot, catch up anything a restart may have skipped.
   swingGuard(swingAtOpen)().then(swingGuard(swingAfterClose)).then(emailGuard)
     .then(swingGuard(async () => { const { auditAll } = await import('./swing/audit.js'); await auditAll() }))

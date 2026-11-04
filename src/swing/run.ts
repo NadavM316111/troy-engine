@@ -148,7 +148,7 @@ export async function atOpen(force = false) {
   try {
     if (!tablesReady) { await ensureSwingTables(); tablesReady = true }
     const today = etDayKey()
-    if (!force && etMinutesNow() < 9 * 60 + 35) return
+    if (!force && etMinutesNow() < 10 * 60) return   // by 10:00 Yahoo has posted the official open for every stock
     const us = await users(); if (!us.length) return
     const books = (await allBooks(us)).filter(b => b.book?.pending && b.book.pending.decidedOn < today && b.book.lastExecDay < today)
     if (!books.length) return
@@ -157,6 +157,16 @@ export async function atOpen(force = false) {
     if (!spy || spy.days[spy.days.length - 1] !== today) { await log('info', `swing: no bar for today (${today}) yet or market closed, holding orders`); return }
     for (const { u, profile, book } of books) {
       applySplits(book!, raw)
+      // Never fill at a stale price: every stock with an order today must have today's bar with a real open.
+      // If one is missing, hold all of this book's orders and retry on the next run (every 10 minutes);
+      // only the last run of the morning (11:50) fills anyway, and says so.
+      const pend = book!.pending!
+      const need = new Set<string>([...pend.exits.map(x => x.sym), ...pend.entries.map(x => x.sym), ...(pend.partials ?? []).map(x => x.sym), ...(pend.trimTo ? book!.positions.map(p => p.sym) : [])])
+      const missing = [...need].filter(sym => { const q = S[sym]; const i = q?.idx.get(today); return !q || i === undefined || !(q.fo[i] > 0) })
+      if (missing.length) {
+        if (!force && etMinutesNow() < 11 * 60 + 50) { await log('info', `[${u.email}] ${profile}: waiting for today's official open on ${missing.join(', ')}, will retry`, undefined, u.id); continue }
+        await log('warn', `[${u.email}] ${profile}: no official open by 11:50 for ${missing.join(', ')}; filling those at the last price`, undefined, u.id)
+      }
       const b = S['BTC-USD']
       const btcNow = b ? b.fc[b.days.length - 1] : undefined
       const fills = execute(book!, S, today, () => randomUUID(), { btcFillPx: btcNow })
