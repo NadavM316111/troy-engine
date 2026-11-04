@@ -2,11 +2,12 @@
    BROKER - mirrors the TROY book into an Alpaca account (paper by default).
 
    Troy's own paper book stays the source of truth. Every trading morning at
-   9:15 ET this module works out what Troy will hold after today's open,
-   scales it to the Alpaca account's size, and sends Alpaca only the
-   differences:
-     - stocks as market-on-open orders (time_in_force "opg"), which fill at
-       the official opening auction, the price the backtest assumes
+   10:05 ET, right after Troy's own fills at the open, this module takes what
+   Troy now holds, scales it to the Alpaca account's size, and sends Alpaca
+   only the differences:
+     - stocks as regular market orders (time_in_force "day"). Market-on-open
+       orders were tried first, but Alpaca's paper simulator filled only small
+       pieces of them at the open and let the rest expire.
      - Bitcoin as a regular crypto market order
    The first run copies Troy's whole portfolio in; after that it mirrors each
    buy and sell. Nothing here can change a Troy decision, and every failure is
@@ -72,7 +73,7 @@ export function diffOrders(target: Map<string, number>, held: Map<string, number
   return orders.sort((a, b) => rank(a) - rank(b))
 }
 
-/** 9:15 ET: send today's mirror orders. */
+/** 10:05 ET (after Troy's fills): send today's mirror orders. */
 export async function mirrorOpen(S: Record<string, DSeries>) {
   if (!alpacaOn()) return
   const today = etDayKey()
@@ -80,7 +81,7 @@ export async function mirrorOpen(S: Record<string, DSeries>) {
     const u = (await activeUsers()).find(x => String(x.email).toLowerCase() === MIRROR); if (!u) { await log('warn', `alpaca: no user ${MIRROR}`); return }
     const book = await loadBook(u.user_id, 'TROY'); if (!book) return
     if ((book as any).alpaca?.sentDay >= today) return
-    const clock = await api('/v2/clock'); if (!String(clock.next_open ?? '').startsWith(iso(today))) { await log('info', 'alpaca: market not opening today, no orders'); return }
+    const clock = await api('/v2/clock'); if (!clock.is_open && !String(clock.next_open ?? '').startsWith(iso(today))) { await log('info', 'alpaca: market not opening today, no orders'); return }
     const acct = await api('/v2/account'), equity = Number(acct.equity)
     const held = new Map<string, number>(); for (const p of await api('/v2/positions')) held.set(fromAlpaca(p.symbol), Number(p.qty))
     const { shares, equity: troyEq } = targetHoldings(book, S, today)
@@ -90,7 +91,7 @@ export async function mirrorOpen(S: Record<string, DSeries>) {
     const sent: string[] = [], failed: string[] = []
     for (const o of orders) {
       const crypto = o.sym === 'BTC-USD'
-      const body: any = { symbol: toAlpaca(o.sym), side: o.side, type: 'market', time_in_force: crypto ? 'gtc' : 'opg', client_order_id: `troy-${iso(today)}-${o.sym}-${o.side}` }
+      const body: any = { symbol: toAlpaca(o.sym), side: o.side, type: 'market', time_in_force: crypto ? 'gtc' : 'day', client_order_id: `troy-${iso(today)}-${o.sym}-${o.side}` }
       if (o.notional) body.notional = String(o.notional); else body.qty = String(o.qty)
       try { await api('/v2/orders', { method: 'POST', body }); sent.push(`${o.side.toUpperCase()} ${o.qty ?? '$' + o.notional} ${o.sym}`) }
       catch (e: any) { if (/client_order_id/.test(String(e?.message))) continue; failed.push(`${o.side} ${o.sym}: ${String(e?.message ?? e).slice(0, 120)}`) }

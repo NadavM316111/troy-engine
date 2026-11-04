@@ -216,8 +216,8 @@ async function main() {
   cron.schedule('20,35,50 16 * * 1-5', swingGuard(swingAfterClose), tz)
   cron.schedule('*/15 17-19 * * 1-5', swingGuard(swingAfterClose), tz)
   cron.schedule('0,10,20,30,40,50 10-11 * * 1-5', swingGuard(swingAtOpen), tz)   // fills at 10:00, retries every 10 min to 11:50
-  // Alpaca mirror (only when its Railway variables are set): market-on-open orders at 9:15
-  cron.schedule('15 9 * * 1-5', swingGuard(async () => { const { alpacaOn, mirrorOpen } = await import('./swing/broker.js'); if (!alpacaOn()) return; const { loadUniverse } = await import('./swing/run.js'); await mirrorOpen((await loadUniverse('3mo')).S) }), tz)
+  // Alpaca mirror (only when its Railway variables are set): regular market orders at 10:05, after Troy's own fills
+  cron.schedule('5,25 10 * * 1-5', swingGuard(async () => { const { alpacaOn, mirrorOpen } = await import('./swing/broker.js'); if (!alpacaOn()) return; const { loadUniverse } = await import('./swing/run.js'); await mirrorOpen((await loadUniverse('3mo')).S) }), tz)
   // On boot, catch up anything a restart may have skipped.
   swingGuard(swingAtOpen)().then(swingGuard(swingAfterClose)).then(emailGuard)
     .then(swingGuard(async () => { const { auditAll } = await import('./swing/audit.js'); await auditAll() }))
