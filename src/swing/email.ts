@@ -26,7 +26,15 @@ export async function sendTroyEmails() {
       const hist = book.equityHistory, prev = hist.length > 1 ? hist[hist.length - 2].v : book.budget
       const dayChg = book.equity - prev, dayPct = 100 * dayChg / Math.max(1e-9, prev)
       const label = new Date(today * 86400000).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' })
-      const body = await swingSection(u.user_id)
+      let body = await swingSection(u.user_id)
+      const al = (book as any).alpaca
+      if (al) {
+        const { alpacaSnapshot } = await import('./broker.js'); const a = await alpacaSnapshot()
+        if (a) {
+          const day = a.equity - a.lastEquity, since = 100 * (a.equity / al.startEquity - 1), troySince = 100 * (book.equity / (book.budget || 1) - 1)
+          body = body + `<div style="padding:0 28px 14px;font-size:12px;color:#666">Alpaca paper (mirror, ${(100 * al.lastScale).toFixed(1)}% of Troy): ${money(a.equity)} · ${money(day)} today · ${since >= 0 ? '+' : ''}${since.toFixed(2)}% since it started vs Troy ${troySince >= 0 ? '+' : ''}${troySince.toFixed(2)}% since its start${al.lastFailed ? ` · <span style="color:#c0392b">${al.lastFailed} order(s) failed this morning, see logs</span>` : ''}</div>`
+        }
+      }
       const html = `<!doctype html><html><body style="margin:0;padding:24px;background:#fafafa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1a1a1a">
 <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #e5e5e5;border-radius:12px;overflow:hidden">
   <div style="padding:22px 28px 0"><div style="font-size:11px;letter-spacing:.12em;color:#999;text-transform:uppercase">Troy · Paper · ${label}</div></div>
