@@ -218,6 +218,13 @@ async function main() {
   cron.schedule('0,10,20,30,40,50 10-11 * * 1-5', swingGuard(swingAtOpen), tz)   // fills at 10:00, retries every 10 min to 11:50
   // Alpaca mirror (only when its Railway variables are set): regular market orders at 10:05, after Troy's own fills
   cron.schedule('5,25 10 * * 1-5', swingGuard(async () => { const { alpacaOn, mirrorOpen } = await import('./swing/broker.js'); if (!alpacaOn()) return; const { loadUniverse } = await import('./swing/run.js'); await mirrorOpen((await loadUniverse('3mo')).S) }), tz)
+  // TROY V3.0, the second Alpaca account (only when its ALPACA2_* Railway variables are set): TROY at 10:07 like the first account, plus SS72 in shadow mode outside the regular session (logs only, no orders): src/swing/v3.ts, src/swing/ss72.ts
+  cron.schedule('7,27 10 * * 1-5', swingGuard(async () => { const v3 = await import('./swing/v3.js'); if (v3.v3On()) await v3.v3Open() }), tz)
+  cron.schedule('* 16-23 * * 0-5', swingGuard(async () => { const s = await import('./swing/ss72.js'); await s.ss72Tick() }), tz)
+  cron.schedule('* 0-3 * * 1-5', swingGuard(async () => { const s = await import('./swing/ss72.js'); await s.ss72Tick() }), tz)
+  cron.schedule('50 19 * * 1-5', swingGuard(async () => { const s = await import('./swing/ss72.js'); await s.ss72NightPlan() }), tz)
+  cron.schedule('50 20 * * 0', swingGuard(async () => { const s = await import('./swing/ss72.js'); await s.ss72NightPlan() }), tz)
+  cron.schedule('25 9 * * 1-5', swingGuard(async () => { const s = await import('./swing/ss72.js'); await s.ss72OpeningRead() }), tz)
   // On boot, catch up anything a restart may have skipped.
   swingGuard(swingAtOpen)().then(swingGuard(swingAfterClose)).then(emailGuard)
     .then(swingGuard(async () => { const { auditAll } = await import('./swing/audit.js'); await auditAll() }))
