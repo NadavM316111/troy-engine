@@ -244,6 +244,24 @@ export async function newsSince(syms: string[], startMs: number) {
   return hit
 }
 
+/* ── digest for the daily email (memory: since the engine last started) ─── */
+const DIGEST: { at: number; kind: string; text: string }[] = []
+let LAST_READ: { at: number; text: string } | null = null, LAST_TC: { at: number; text: string } | null = null, STARTED = Date.now()
+function note(text: string) {
+  const kind = /WOULD SELL/.test(text) ? 'sell' : /OVERRIDE/.test(text) ? 'override' : /SPIKE/.test(text) ? 'spike' : /MARKET WARNING/.test(text) ? 'warning' : /EMERGENCY/.test(text) ? 'emergency' : /HALTED/.test(text) ? 'halt' : 'other'
+  if (kind === 'other') return
+  DIGEST.push({ at: Date.now(), kind, text }); if (DIGEST.length > 500) DIGEST.shift()
+}
+const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+/** The SS72 lines for the daily email: what shadow mode would have done in the last day. */
+export function ss72EmailHtml(sinceMs: number): string {
+  const d = DIGEST.filter(x => x.at >= sinceMs), n = (k: string) => d.filter(x => x.kind === k).length
+  const spikes = d.filter(x => x.kind === 'spike').map(x => (x.text.match(/SPIKE(?: REGISTER)? (\S+) \+?([\d.]+)%/) ?? []).slice(1).join(' +') + '%').filter(x => x.length > 2)
+  const acts = d.filter(x => x.kind === 'sell' || x.kind === 'override' || x.kind === 'emergency' || x.kind === 'halt').map(x => esc(x.text.replace(/^.*?\[SS72 SHADOW\] /, '').slice(0, 160)))
+  const read = LAST_READ && LAST_READ.at >= sinceMs ? esc(LAST_READ.text) : 'none yet', tc = LAST_TC && LAST_TC.at >= sinceMs ? esc(LAST_TC.text) : 'not run yet'
+  return `<div style="padding:0 28px 14px;font-size:12px;color:#666;line-height:1.55">SS72 shadow, last 24 hours (nothing traded at night): ${n('sell')} would-sell, ${n('override')} override, ${n('emergency')} emergency exit, ${n('warning')} market warning, ${spikes.length} spike${spikes.length === 1 ? '' : 's'}${spikes.length ? ` (${esc(spikes.slice(0, 6).join(', '))})` : ''}${acts.length ? `<br>${acts.slice(0, 5).join('<br>')}` : ''}<br>Opening Read: ${read}<br>TC-01N: ${tc}${STARTED > sinceMs ? '<br><span style="color:#999">(the engine restarted in this window: earlier events are in the logs)</span>' : ''}</div>`
+}
+
 /* ── the night book (memory; rebuilt after a restart) ──────────────────── */
 interface Night { key: string; anchors: Map<string, number>; lines: Map<string, LineState>; held: Map<string, number>; equity: number; warn: Map<string, { n: number; fired?: boolean }>; emerg: Map<string, { n: number; fired?: boolean }>; spikes: { sym: string; at: string; chg: number; held: boolean; news?: string }[]; lastHour: number; universe: string[] }
 let NIGHT: Night | null = null
@@ -278,10 +296,10 @@ async function tick() {
   if (!NIGHT || NIGHT.key !== anchorDay) NIGHT = await buildNight(anchorDay, anchorDay)
   const N = NIGHT, sc = await scope([...N.lines.keys(), ...N.universe, 'SPY', 'QQQ'])
   const held = [...N.lines.keys()].filter(s => sc.inScope(s))
-  for (const sym of N.lines.keys()) if (sc.halted(sym) && !N.warn.get('halt-' + sym)?.fired) { N.warn.set('halt-' + sym, { n: 0, fired: true }); await log('warn', `${TAG} ${P} ${sym} is HALTED for the night session: no order possible, would alert Titi and wait`) }
+  for (const sym of N.lines.keys()) if (sc.halted(sym) && !N.warn.get('halt-' + sym)?.fired) { N.warn.set('halt-' + sym, { n: 0, fired: true }); note(`${sym} is HALTED for the night session`); await log('warn', `${TAG} ${P} ${sym} is HALTED for the night session: no order possible, would alert Titi and wait`) }
   const watch = [...new Set([...held, 'SPY', 'QQQ', ...(ses === 'night' ? N.universe.filter(s => sc.inScope(s)) : [])])]
   const q = await quotes(watch, ses === 'post' ? 'iex' : 'overnight')
-  const say = (m: string, d?: unknown) => log('info', `${TAG} ${P} ${m}`, d)
+  const say = (m: string, d?: unknown) => { note(m); return log('info', `${TAG} ${P} ${m}`, d) }
   if (ses === 'post') {
     for (const sym of held) {
       const st = N.lines.get(sym)!, px = q.get(sym)?.mid ?? NaN, c = N.emerg.get(sym) ?? { n: 0 }; N.emerg.set(sym, c)
@@ -392,6 +410,7 @@ export async function ss72OpeningRead(opts: { dryRun?: boolean } = {}) {
   const pc = (x: number) => `${x >= 0 ? '+' : ''}${(100 * x).toFixed(2)}%`
   const moved = [...reads.values()].filter(r => r.sym !== 'SPY' && r.sym !== 'QQQ' && r.verdict !== 'FLAT').sort((a, b) => Math.abs(b.score) - Math.abs(a.score))
   const msg = `${TAG} ${P} OPENING READ ${trade}: MARKET SPY ${pc(spy.score)} (Asia ${pc(spy.asia)}, London ${pc(spy.london)}, ${spy.agreement}), QQQ ${pc(qqq.score)} (${qqq.agreement}); ${moved.length} stocks moved 1%+: ${moved.slice(0, 15).map(r => `${r.sym} ${r.direction} ${pc(r.score)} ${r.verdict} w${r.weight}`).join(', ') || 'none'}; volume history: ${spy.thin}; night bars seen sip ${night.got.sip ?? 0} / boats ${night.got.boats ?? 0}`
+  if (!opts.dryRun) LAST_READ = { at: Date.now(), text: `SPY ${pc(spy.score)} (Asia ${pc(spy.asia)}, London ${pc(spy.london)}, ${spy.agreement}), QQQ ${pc(qqq.score)}; ${moved.length} stocks moved 1%+${moved.length ? `: ${moved.slice(0, 6).map(r => `${r.sym} ${pc(r.score)} ${r.verdict}`).join(', ')}` : ''}` }
   if (!opts.dryRun) await log('info', msg, { reads: [...reads.values()].map(r => ({ sym: r.sym, close4: r.close4, p3: r.p3, p925: r.p925, asia: r.asia, london: r.london, wA: r.wA, wL: r.wL, score: r.score, agreement: r.agreement, verdict: r.verdict, weight: r.weight, thin: r.thin, news: r.news })) })
   return { trade, reads, got: night.got, msg }
 }
@@ -468,6 +487,7 @@ export async function tc01nDaily() {
   if (!v3On()) return
   try {
     const r = await tc01n(), fails = r.filter(x => x.ok === false), waits = r.filter(x => x.ok === null)
+    LAST_TC = { at: Date.now(), text: fails.length ? `FAIL ${fails.length} of ${r.length} (${fails.map(x => x.name).join('; ')})` : waits.length ? `not yet (${waits.length} waiting)` : `PASS ${r.length} of ${r.length}` }
     await log(fails.length ? 'warn' : 'info', `${TAG} ${P} TC-01N ${etDate(Date.now())}: ${fails.length ? `FAIL ${fails.length} of ${r.length}` : waits.length ? `NOT YET (${waits.length} waiting)` : `PASS ${r.length} of ${r.length}: a clean night`}${fails.length || waits.length ? ': ' + [...fails, ...waits].map(x => `${x.name}: ${x.note}`).join(' | ') : ''}`, { checks: r })
   } catch (e: any) { await log('warn', `${TAG} ${P} TC-01N could not run`, { err: String(e?.message ?? e) }) }
 }
