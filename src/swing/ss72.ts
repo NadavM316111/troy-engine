@@ -45,6 +45,7 @@ import { log } from '../db.js'
 import { STOCK_LIBRARY, sectorOf } from '../rules.js'
 import { type DSeries } from './core.js'
 import { api2, data2, v3On, account2, troyBook2, TAG } from './v3.js'
+import { fetchLiveDaily } from './data.js'
 
 export const SS72 = {
   line: { calm: -0.14, normal: -0.16, wild: -0.18 }, ceiling: -0.18, floorGap: 0.05,
@@ -358,7 +359,7 @@ export async function ss72OpeningRead(opts: { dryRun?: boolean } = {}) {
   const now = Date.now(), isTD = await tradingDays(), trade = etDate(now)
   if (!isTD(trade) && !opts.dryRun) return null
   let prev = addDays(trade, -1); while (!isTD(prev)) prev = addDays(prev, -1)
-  const w = readWindows(trade, prev), all = [...new Set(['SPY', 'QQQ', ...UNIVERSE()])], sc = await scope(all)
+  const w = readWindows(trade, addDays(trade, -1)), all = [...new Set(['SPY', 'QQQ', ...UNIVERSE()])], sc = await scope(all)
   const syms = all.filter(s => sc.inScope(s) || s === 'SPY' || s === 'QQQ')
   const { loadUniverse } = await import('./run.js'); const { S } = await loadUniverse('5d'), pk = Math.round(Date.parse(prev + 'T00:00:00Z') / 86400000)
   const night = await mergedBars(syms, '1Min', w.asiaStart, Math.min(w.end, now))
@@ -401,4 +402,72 @@ export async function ss72Preview() {
   const anchorDay = lastTD(isTD(d) && etMin(now) < 16 * 60 + 5 ? addDays(d, -1) : d, isTD)
   const N = await buildNight(anchorDay, anchorDay), sc = await scope([...N.lines.keys(), 'SPY', 'QQQ'])
   return { session: sessionAt(now, isTD), tradeDate: tradeDateOf(now, isTD), anchorDay, equity: N.equity, anchors: { SPY: N.anchors.get('SPY'), QQQ: N.anchors.get('QQQ') }, lines: [...N.lines.values()].map(l => ({ ...l, inScope: sc.inScope(l.sym), halted: sc.halted(l.sym), tradable: sc.tradable(l.sym) })) }
+}
+
+/** TC-01N, SS72's night data integrity test (section 9). Read-only. Each check runs on its own. */
+export async function tc01n(): Promise<{ name: string; ok: boolean | null; note: string }[]> {
+  const res: { name: string; ok: boolean | null; note: string }[] = []
+  const add = (name: string, ok: boolean | null, note: string) => { res.push({ name, ok, note }) }
+  /* each check on its own: a network failure in one (e.g. Alpaca not answering) fails that check only */
+  const check = async (name: string, fn: () => Promise<void>) => { try { await fn() } catch (e: any) { add(name, false, `could not run: ${String(e?.cause?.code ?? e?.message ?? e).slice(0, 120)} (network or Alpaca; rerun)`) } }
+  const isTD = await tradingDays(), now = Date.now()
+  let trade = etDate(now); if (etMin(now) >= 20 * 60 || !isTD(trade)) { do { trade = addDays(trade, 1) } while (!isTD(trade)) }
+  let lastNight = etDate(now); if (etMin(now) < 4 * 60 + 20 || !isTD(lastNight)) { do { lastNight = addDays(lastNight, -1) } while (!isTD(lastNight)) }
+  let prev = addDays(lastNight, -1); while (!isTD(prev)) prev = addDays(prev, -1)
+  const W = readWindows(lastNight, addDays(lastNight, -1))
+
+  // 1 + 2: both feeds through the night, minute by minute, including the 8-9 pm pause
+  await check('night prices from the exchange feed and the ATS feed', async () => {
+  const B = await mergedBars(['SPY', 'QQQ'], '1Min', W.asiaStart - 3600000, localToUtc(lastNight, 4, 0, 'America/New_York'))
+  const spy = [...(B.bars.get('SPY')?.values() ?? [])]
+  const perHour = new Map<number, number>(); for (const b of spy) { const h = Math.floor(etMin(b.t) / 60); perHour.set(h, (perHour.get(h) ?? 0) + 1) }
+  const hours = [20, 21, 22, 23, 0, 1, 2, 3].map(h => `${String(h).padStart(2, '0')}h ${perHour.get(h) ?? 0}`).join(', ')
+  const N = await mergedBars(['SPY', 'QQQ'], '1Min', W.asiaStart, localToUtc(lastNight, 4, 0, 'America/New_York'))   // 9 pm-4 am only
+  const exch = (N.got.sip ?? 0) >= 60, ats = (N.got.boats ?? 0) >= 60, early = W.asiaStart < Date.parse('2026-12-07T02:00:00Z')
+  add('night prices from the exchange feed and the ATS feed', exch && ats ? true : early ? null : false, `night of ${prev} -> ${lastNight}, 9 pm-4 am: exchange (sip) ${N.got.sip ?? 0} bars, overnight ATS (boats) ${N.got.boats ?? 0} bars for SPY+QQQ (60+ each needed); merged per minute, volumes added${early ? '; exchanges start their night session Sunday Dec 6, 9 pm: rerun Monday morning' : ''}`)
+  const nightMinutes = [21, 22, 23, 0, 1, 2, 3].reduce((a, h) => a + (perHour.get(h) ?? 0), 0)
+  add('1-minute bars build through the night, with the 8-9 pm pause', nightMinutes > 0 ? nightMinutes >= 7 * 60 * 0.5 : null, `SPY minutes with a merged bar, by ET hour: ${hours} (the 20h hour is the pause: only ATS trades expected)`)
+  })
+
+  // 3: trade date roll-over and one definition of "today"
+  await check('trade date rolls over, every sheet on the same "today"', async () => {
+  const at = (iso: string, h: number, m: number) => localToUtc(iso, h, m, 'America/New_York')
+  const ex = [[trade, 19, 59], [trade, 20, 0], [trade, 21, 0]] as const
+  const roll = ex.map(([d, h, m]) => `${d} ${h}:${String(m).padStart(2, '0')} -> ${tradeDateOf(at(d, h, m), isTD)} (${sessionAt(at(d, h, m), isTD)})`).join('; ')
+  const okRoll = isTD(trade) ? tradeDateOf(at(trade, 19, 59), isTD) === trade && tradeDateOf(at(trade, 20, 0), isTD) > trade : true
+  add('trade date rolls over, every sheet on the same "today"', okRoll, `${roll}. The industry trade date (TRF/CAT) rolls at 8 pm; SS72 says 9 pm (the night session): this engine uses 8 pm for trade dates and the 9:30-4 session for every "today" volume and price`)
+  const y = await fetchLiveDaily('SPY', '5d'), lastBar = y?.bars[y.bars.length - 1]
+  const lastBarDay = lastBar ? new Date(lastBar[0] * 86400000).toISOString().slice(0, 10) : 'none'
+  let expectBar = etDate(now); if (!isTD(expectBar) || etMin(now) < 9 * 60 + 30) { do { expectBar = addDays(expectBar, -1) } while (!isTD(expectBar)) }
+  add('daily bars dated by the regular session (Yahoo)', lastBarDay === expectBar, `SPY's latest Yahoo daily bar is dated ${lastBarDay}, expected ${expectBar}${lastBarDay > expectBar ? ': Yahoo now dates night trading as the next day; TROY would need a fix' : ''}`)
+  })
+
+  // 4: overnight_tradable / overnight_halted read live
+  await check('overnight_tradable and overnight_halted read live', async () => {
+  const sc = await scope(['SPY', 'QQQ', 'AAPL', 'IBIT'], true)
+  add('overnight_tradable and overnight_halted read live', sc.tradable('SPY') || sc.tradable('AAPL'), `SPY ${sc.tradable('SPY') ? 'tradable' : 'not tradable'}${sc.halted('SPY') ? ' HALTED' : ''}, QQQ ${sc.tradable('QQQ') ? 'tradable' : 'not tradable'}, AAPL ${sc.tradable('AAPL') ? 'tradable' : 'not tradable'}, IBIT ${sc.tradable('IBIT') ? 'tradable' : 'not tradable'} (asset attributes, re-read per decision)`)
+  })
+
+  // 5: the 4 pm anchor survives the reset, and two sources agree on it
+  await check('the 4 pm anchor survives the reset (and two sources agree)', async () => {
+  const p1 = await ss72Preview(), p2 = await ss72Preview()
+  const same = p1.anchors.SPY === p2.anchors.SPY && p1.lines.every((l: any, i: number) => l.line === p2.lines[i]?.line)
+  let alp = NaN; try { const j = await data2(`/v2/stocks/bars?symbols=SPY&timeframe=1Day&start=${p1.anchorDay}&end=${p1.anchorDay}&feed=sip&adjustment=raw`); alp = j?.bars?.SPY?.[0]?.c ?? NaN } catch { }
+  const gap = p1.anchors.SPY && alp > 0 ? p1.anchors.SPY / alp - 1 : NaN
+  add('the 4 pm anchor survives the reset (and two sources agree)', same && Number.isFinite(gap) && Math.abs(gap) < 0.001, `rebuilt twice: ${same ? 'identical' : 'DIFFERENT'}; SPY ${p1.anchorDay} close Yahoo ${p1.anchors.SPY?.toFixed(2)} vs Alpaca ${Number.isFinite(alp) ? alp.toFixed(2) : 'n/a'} (${Number.isFinite(gap) ? (100 * gap).toFixed(3) + '%' : 'n/a'})`)
+  })
+
+  // 6: time-zone rules for the U.S. and UK clock changes
+  const cases: [string, string][] = [['2026-12-08', '03:00'], ['2027-03-16', '04:00'], ['2027-03-30', '03:00'], ['2027-11-02', '04:00'], ['2027-11-09', '03:00']]
+  const tz = cases.map(([d, want]) => { const m = etMin(readWindows(d, addDays(d, -1)).boundary), got = `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; return { d, want, got } })
+  add('time-zone rules (U.S. and UK clock changes)', tz.every(x => x.got === x.want), `London open in ET: ${tz.map(x => `${x.d} ${x.got}${x.got === x.want ? '' : ` (want ${x.want})`}`).join(', ')}`)
+  return res
+}
+/** 4:30 am ET, Monday-Friday: TC-01N on the night that just ended, one log line. A clean night = no FAIL. */
+export async function tc01nDaily() {
+  if (!v3On()) return
+  try {
+    const r = await tc01n(), fails = r.filter(x => x.ok === false), waits = r.filter(x => x.ok === null)
+    await log(fails.length ? 'warn' : 'info', `${TAG} ${P} TC-01N ${etDate(Date.now())}: ${fails.length ? `FAIL ${fails.length} of ${r.length}` : waits.length ? `NOT YET (${waits.length} waiting)` : `PASS ${r.length} of ${r.length}: a clean night`}${fails.length || waits.length ? ': ' + [...fails, ...waits].map(x => `${x.name}: ${x.note}`).join(' | ') : ''}`, { checks: r })
+  } catch (e: any) { await log('warn', `${TAG} ${P} TC-01N could not run`, { err: String(e?.message ?? e) }) }
 }
